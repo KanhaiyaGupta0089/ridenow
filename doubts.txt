@@ -1,0 +1,318 @@
+RideNow Microservices Project — Doubts Log
+============================================
+(Question asked -> brief answer + prerequisites to learn)
+
+
+Q1: Why split rider-service and driver-service instead of one "user-service"
+to avoid data replication?
+------------------------------------------------------------------
+A: They look like the same "user" entity but diverge fast:
+  - Different data: driver needs live location, vehicle docs, KYC,
+    earnings; rider needs payment methods, ride history, ratings given.
+  - Different scale profile: driver location updates are high-frequency
+    writes (needs Redis geo-index); rider data is mostly light reads/writes.
+  - Different deploy cadence in real teams: driver features ship
+    independently from rider features.
+  - Replication concern is valid — fix is a shared auth-service that
+    owns identity (user_id, name, phone/email, login). rider-service and
+    driver-service only store domain-specific extra fields, referenced by
+    user_id. This avoids duplicating the same fields while keeping
+    domains separate.
+  - Merging into one user-service (with internal modules) is a legitimate
+    simpler alternative for a smaller/solo project — tradeoff is losing
+    independent scaling/deploy story, gaining simplicity.
+
+Prerequisites to learn:
+  - Database-per-service pattern (why microservices avoid a shared DB)
+  - Bounded Context (from Domain-Driven Design) — deciding service
+    boundaries by business concept, not by table similarity
+  - Data duplication vs single source of truth in distributed systems
+
+
+Q2: Is a "rider" just a "driver" who has accepted a ride (i.e. is rider a
+subset/state of driver, with driver also including idle registered users)?
+------------------------------------------------------------------
+A: No — Rider and Driver are two separate roles/entities, not two states
+of the same entity.
+  - Rider = the customer/passenger who requests rides. Still "a rider"
+    even with zero active rides (just idle).
+  - Driver = the person who provides rides. Still "a driver" even when
+    offline/not currently driving anyone.
+  - What you were describing (active vs not-yet-active) is just a STATUS
+    field inside each service, not a different entity:
+      Rider statuses: idle -> requesting -> on_trip -> completed
+      Driver statuses: offline -> available -> matched -> on_trip
+  - Mistake being corrected: confusing "different states over time" with
+    "different entities". These are two different concepts in modeling.
+
+Prerequisites to learn:
+  - Entity vs state/status — an entity has a persistent identity (Rider,
+    Driver); status is a value that changes over that entity's lifetime
+    (available, on_trip, offline). Get this distinction solid before
+    designing DB schemas — it's a common early data-modeling mistake.
+
+
+Q3 (design note, not asked but recorded): Why put "role" inside the JWT
+payload, and why does api-gateway decode tokens locally instead of
+calling auth-service on every request?
+------------------------------------------------------------------
+A:
+  - role (rider/driver/admin) is embedded as a claim in the JWT itself.
+    This lets the gateway (and any service) check permissions straight
+    from the token without a DB lookup or a network call to auth-service.
+  - api-gateway decodes/verifies the JWT locally using a SHARED SECRET
+    (JWT_SECRET_KEY) that must be identical in auth-service's .env and
+    api-gateway's .env. auth-service signs tokens with this secret;
+    gateway verifies with the same secret (HS256 = symmetric signing).
+  - Tradeoff: faster (no extra network hop per request) but means the
+    secret is now held by two services — bigger secret "blast radius"
+    if leaked. Fine for this project's scope; a stricter setup would use
+    asymmetric signing (RS256) so only auth-service holds the private
+    key and others hold only the public key to verify.
+
+Prerequisites to learn:
+  - Symmetric vs asymmetric signing (HS256 vs RS256) for JWTs
+  - Why hardcoding vs environment-based config matters (12-factor app
+    config principle) — secrets must never be committed to git
+
+
+Q_extra: Why 5 seconds wait in the manual curl test, and why did trip
+status become "accepted" when the driver never actually accepted
+anything (matching-service just returns a list of candidates)?
+------------------------------------------------------------------
+A:
+  - The 5s wait was arbitrary test-script padding (outbox relay polls
+    every 2s + network hops), not a real system requirement — in a real
+    app the rider's screen would get pushed a live update, not poll.
+  - The auto-accept was a REAL BUG, not a simplification: matching-
+    service found a driver and trip-service immediately marked the trip
+    "accepted" with zero driver consent step. This contradicted our own
+    earlier design where "accepted" was supposed to specifically mean
+    "the driver said yes."
+  - FIXED: added a new "offered" state between "requested" and
+    "accepted". matching-service's driver.matched event now only moves
+    the trip to "offered" (see offer_trip_to_driver). Two new endpoints,
+    POST /trips/{id}/accept and POST /trips/{id}/reject, let the actual
+    driver respond. Rejecting clears driver_id, reopens the trip
+    ("requested" again), and re-publishes ride.requested excluding the
+    rejected driver so matching-service tries someone else next.
+  - This required an idempotency redesign too: a trip can now have
+    MULTIPLE legitimate match attempts (one per rejection), so the old
+    "one match attempt per trip, ever" uniqueness rule broke. Fixed with
+    a per-trip match_attempt_number that increments on each rejection,
+    and the uniqueness constraint moved to (trip_id, attempt_number)
+    instead of trip_id alone.
+
+Prerequisites to learn:
+  - Optimistic vs pessimistic assignment — auto-picking a driver
+    (optimistic, what we had) vs requiring explicit confirmation before
+    committing (pessimistic/consent-based, what real ride-hailing apps
+    do and what we now do)
+  - Composite unique constraints — enforcing uniqueness across a
+    combination of columns (trip_id + attempt_number together) instead
+    of a single column, needed whenever "one of these per X" isn't
+    actually "one ever," but "one per version/attempt/round of X"
+
+
+Q_extra2: Live-tested the reject/re-match flow in real Docker containers
+and it FAILED with "column match_attempt_number does not exist" — why,
+given the code and unit tests were correct?
+------------------------------------------------------------------
+A: Base.metadata.create_all() (used since the first services were
+scaffolded, flagged as a TODO back then) only creates tables that don't
+exist yet. It NEVER alters an EXISTING table to add a new column. Since
+trips/match_attempts tables already existed in the running database
+from before this session's model changes, adding match_attempt_number
+(trip-service) and attempt_number (matching-service) to the Python
+models did nothing to the real database — the app and the database
+schema silently drifted apart. Unit tests never caught this because
+they use mocked sessions/objects, not a real schema.
+
+FIX: set up real Alembic migrations for both services (see notes/13).
+Key steps: env.py points at the service's own Settings for the DB URL
+and at Base.metadata for autogenerate; async engine needs bridging via
+async_engine_from_config + run_sync, same pattern as the old create_all
+call; autogenerated migrations adding a NOT NULL column to a table with
+existing rows need a server_default for backfill, removed right after
+so future rows get their value from the app, not a silent DB default;
+Dockerfile CMD changed to shell form (`alembic upgrade head && uvicorn
+...`) so migrations run automatically on every container start.
+
+Prerequisites to learn:
+  - Schema drift — when your ORM models and the actual database
+    structure disagree, usually because schema changes were applied to
+    one but not the other
+  - Why unit tests with mocked DB sessions can't catch schema drift —
+    they never touch a real schema, only Python objects standing in
+    for one
+  - Backfilling a NOT NULL column added to a table with existing rows
+    (server_default at add-time, removed after, vs a permanent default)
+
+
+Q4: Why not one global venv for the whole project instead of one venv
+per service?
+------------------------------------------------------------------
+A: A global venv breaks the core microservices guarantee: independent
+deployability.
+  - If every service shares one venv/requirements.txt, upgrading a
+    library for one service risks breaking another, and you can no
+    longer deploy/version services independently.
+  - In Docker (how these actually run in prod), each service's
+    container ALREADY has its own isolated Python env built from its
+    own requirements.txt — that's the real production isolation. A
+    venv is just a local dev convenience mirroring that same boundary,
+    not something that runs in prod itself.
+  - Correct pattern: one venv per service (services/<name>/.venv),
+    each built from that service's own requirements.txt. This is what
+    was set up for auth-service and api-gateway.
+  - A shared dev venv is a legitimate deliberate simplification for a
+    tiny solo project ONLY if you consciously accept losing the
+    isolation guarantee — not something to default to silently.
+
+Prerequisites to learn:
+  - Independent deployability — the core promise of microservices,
+    that each service can be built/tested/deployed on its own schedule
+    without coordinating with others
+  - Virtual environments (venv) as a LOCAL DEV tool vs Docker containers
+    as the actual PRODUCTION isolation mechanism — venv mirrors what
+    Docker already enforces, it doesn't replace it
+
+
+Q5: Why not use sync SQLAlchemy Session if routes are meant to be async
+(user noticed database.py used sync Session while wanting an async system)?
+------------------------------------------------------------------
+A: The original code was actually internally consistent (sync Session +
+plain `def` routes = correct, FastAPI runs sync `def` routes in a thread
+pool so it doesn't block). BUT the user wanted the system to genuinely be
+async for higher I/O throughput, so we converted auth-service fully:
+  - create_engine -> create_async_engine (needs an async driver: asyncpg,
+    not psycopg2)
+  - sessionmaker -> async_sessionmaker producing AsyncSession
+  - get_db() became `async def` using `async with SessionLocal()`
+  - Old `.query(...)` API doesn't support async at all — rewritten using
+    SQLAlchemy 2.0's `select(...)` + `await db.execute(...)` +
+    `result.scalar_one_or_none()`
+  - Routes that touch the DB became `async def` with `await` on every
+    repository call. Routes with NO DB/blocking I/O (refresh, verify —
+    just decode a JWT) were deliberately left as plain `def`, since
+    forcing async on them adds no benefit.
+  - Golden rule: sync call inside `async def` = BLOCKS THE ENTIRE EVENT
+    LOOP for every other concurrent request — this is the real bug to
+    avoid, worse than just using sync everywhere consistently.
+
+Prerequisites to learn:
+  - Event loop basics — why a blocking call inside `async def` stalls
+    every other concurrent request on that same process, not just the
+    current one
+  - SQLAlchemy 2.0's unified select() style vs the legacy .query() API
+  - Why `expire_on_commit=False` matters for async sessions (accessing
+    object attributes after commit shouldn't trigger a lazy DB reload
+    that isn't safely awaitable outside the session context)
+
+
+Q6: Why not one global exception handler class using inheritance from
+Python's logging.Logger (user proposed a CustomLogger subclass overriding
+error/warning/info/critical)?
+------------------------------------------------------------------
+A: Rejected the specific proposed class — it re-implemented Logger's
+existing error/warning/info/critical methods with IDENTICAL behavior
+(just re-checking isEnabledFor + calling self._log, which the base class
+already does). Pure duplication, no new behavior — a real bug in the
+sense that it looks like it's adding capability but isn't.
+
+Broader correction on "class-based architecture is more production
+grade": FALSE as a blanket rule. Production code uses classes where
+there's PERSISTENT STATE + behavior tied to it (SQLAlchemy models,
+Pydantic schemas, a future TripSaga object tracking trip state). It uses
+plain functions where logic is stateless (security.py's
+create_access_token, logging.py's setup_logging/get_logger). Forcing
+stateless logic into a class just to "look object-oriented" is a known
+anti-pattern ("class as namespace"). FastAPI's own idiomatic style
+favors functions + dependency injection (Depends(...)) over
+classes-for-everything.
+
+What WAS kept from the proposal: reading log level from configuration
+instead of hardcoding "INFO". Implemented correctly by adding
+`log_level` to each service's OWN Settings (pydantic-settings, reads
+LOG_LEVEL from that service's .env) and passing it into
+setup_logging(level=...) — NOT by having libs/common read os.getenv
+directly, which would silently couple the shared library to one
+specific env var name every service must use.
+
+Prerequisites to learn:
+  - When to use a class vs a plain function — persistent state +
+    behavior => class; stateless input->output => function
+  - "God object" / "class as namespace" anti-pattern
+  - Dependency injection (FastAPI's Depends()) as an alternative to
+    class-based service/singleton patterns for stateless logic
+
+
+Q7: Instead of raising HTTPException directly in api-gateway's
+security.py, should we create named error classes (e.g. an "access
+token error")?
+------------------------------------------------------------------
+A: Yes — but reuse the shared exception classes from libs/common
+(UnauthorizedError, ForbiddenError) rather than inventing new
+per-service classes for every specific failure reason. Distinguished
+each case with a specific `error_code` string instead of a new class:
+  - missing/malformed Authorization header -> UnauthorizedError(
+      "Missing bearer token", error_code="missing_token")
+  - JWT fails to decode/verify -> UnauthorizedError("Invalid or expired
+      token", error_code="invalid_token")
+  - token decodes fine but type != "access" (e.g. a refresh token used
+      where an access token is required) -> UnauthorizedError("Not an
+      access token", error_code="wrong_token_type")
+  - role not in allowed_roles for a require_role(...) dependency ->
+      ForbiddenError("Insufficient permissions", error_code=
+      "insufficient_role")
+  Rule of thumb: reach for a NEW exception class only if calling code
+  ever needs to `except SpecificError:` and branch differently. If all
+  you need is a distinguishable code/message in the response and logs,
+  a shared class + a unique error_code string is enough and keeps the
+  shared exceptions.py from growing one class per failure reason.
+
+  This also required wiring api-gateway into libs/common the same way
+  auth-service was: added `-e ../../libs/common` to requirements.txt,
+  updated its Dockerfile to COPY libs/common in and mirror the relative
+  path, changed docker-compose's build context to the repo root, and
+  called register_exception_handlers()/setup_logging() in its main.py
+  — without that last step, raising UnauthorizedError would just be an
+  unhandled Python exception producing a raw 500, not a clean 401 JSON
+  response.
+
+Prerequisites to learn:
+  - Error code vs exception class — a string field for distinguishing
+    WHY an error happened (for logs/clients) vs a Python class for
+    distinguishing HOW code should handle it (for try/except branching)
+
+
+Q8: Why isn't rider-service's Rider.user_id a real ForeignKey linking to
+auth-service's User table?
+------------------------------------------------------------------
+A: A real ForeignKey (e.g. ForeignKey("users.id")) only works when both
+tables live in the SAME database — Postgres itself enforces it there
+(reject invalid inserts, cascade deletes, etc). rider-service has its
+own separate database (rider_db) from auth-service's (auth_db) — that's
+the whole point of the database-per-service pattern (Q1). Postgres has
+no mechanism to enforce a constraint against a table in a different
+database, possibly on a different host. So a DB-enforced foreign key
+across services is not just unimplemented here — it's structurally
+impossible in this architecture.
+
+What "linking" means instead across services: `user_id` still holds the
+same UUID value as auth-service's `users.id` — the link exists as DATA,
+just not as a database-enforced CONSTRAINT. Validity is guaranteed at
+the APPLICATION layer instead: e.g. rider-service trusts that `user_id`
+came from a verified JWT (api-gateway already validated it came from a
+real signed-in user via auth-service), rather than the database
+rejecting a bad value.
+
+Prerequisites to learn:
+  - Foreign key constraints — what they actually enforce, and why that
+    enforcement is scoped to a single database
+  - Referential integrity: database-enforced (single DB, strong
+    guarantee) vs application-enforced (cross-service, weaker guarantee
+    but necessary tradeoff once you split databases)
+  - Eventual consistency — the broader idea that cross-service data
+    consistency in microservices is usually "eventually correct" rather
+    than instantly, database-guaranteed correct
